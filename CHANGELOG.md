@@ -4,6 +4,10 @@
 
 Patches `0.0.17` → `0.0.21` (0.0.21 is the limit of the 0.0.x line), then minors `0.1.0` → `0.21.0`, then `1.0.0`.
 
+## 0.0.18
+
+- Backported from srwebstudiobd/opencode-vscode (MIT, v0.3.25): live server transport via official `@opencode/client` SDK (`Service.discover` → shared service, `ensure` via `opencode serve --service` when CLI exists; `session.list` roots-only, `message.list` newest-first paging) with CLI/SQLite fallbacks; pane rows (roots-only, archived hidden, activity sort, UNTITLED, relative time); same-row click = no reload; TUI-mirror transcript (`## User` / `## Assistant (Agent · Model · 1.2s)` / `_Thinking:_` / `**Tool: name**` blocks); separator/case-tolerant path compare
+
 ## 0.0.17
 
 - Next incremental patch after 0.0.16 (no behavior change): version stamps only. Patch line continues to its 0.0.21 limit, then `0.1.0`.

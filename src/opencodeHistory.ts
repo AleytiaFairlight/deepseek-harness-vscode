@@ -11,6 +11,10 @@ export interface OpencodeSession {
   directory?: string;
   updatedAt?: number;
   model?: string;
+  /** Root sessions have no parent; workers/children carry a parentID. */
+  parentId?: string;
+  /** Present when archived; pane hides these unless the user asks. */
+  archivedAt?: number;
 }
 
 export interface OpencodeMessage {
@@ -124,8 +128,48 @@ function toMs(v: unknown): number | undefined {
   return undefined;
 }
 
-async function tryOpencodeApiMessages(sessionId: string, limit: number): Promise<OpencodeMessage[] | null> {
-  const attempts: string[][] = [
+/* ------------------------------------------------------------------ */
+/* Path helpers, backported from srwebstudiobd/opencode-vscode (MIT)  */
+/* packages/core/src/paths.ts: separator/case-tolerant comparison so  */
+/* VS Code spellings (d:\Work) match server spellings (D:\Work).      */
+/* ------------------------------------------------------------------ */
+
+function normalizeSep(p: string): string {
+  return p.replace(/\\/g, '/');
+}
+
+function isWindowsPath(p: string): boolean {
+  return /^[A-Za-z]:/.test(p) || p.startsWith('\\\\');
+}
+
+export function sameDirectory(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const clean = (p: string) => normalizeSep(p).replace(/(?<=.)\/+$/, '');
+  const x = clean(a);
+  const y = clean(b);
+  if (x === y) return true;
+  return (isWindowsPath(a) || isWindowsPath(b)) && x.toLowerCase() === y.toLowerCase();
+}
+
+export function folderBaseName(p: string): string {
+  const parts = normalizeSep(p).replace(/\/+$/, '').split('/');
+  return parts[parts.length - 1] || p;
+}
+
+export function relativeTime(at: number | undefined): string {
+  if (!at) return '';
+  const s = Math.max(0, Math.floor((Date.now() - at) / 1000));
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 30) return `${d}d ago`;
+  return new Date(at).toLocaleDateString();
+}
+
+async function tryOpencodeApiMessages(sessionId: string, limit: number): Promise<OpencodeMessage[] | null> {  const attempts: string[][] = [
     ['session', 'export', sessionId],
     ['api', 'get', `/api/session/${sessionId}`],
     ['api', 'get', `/api/session/${sessionId}/message`],
@@ -208,6 +252,8 @@ function tryNodeSqlite(dbCopy: string, limit: number): OpencodeSession[] | null 
         const projC = pick(sc, ['project_id', 'projectId', 'project']);
         const dirC = pick(sc, ['directory', 'workdir', 'cwd', 'worktree', 'path']);
         const updC = pick(sc, ['time_updated', 'timeUpdated', 'updated_at', 'updatedAt', 'time_created', 'timeCreated', 'created_at', 'createdAt', 'created']);
+        const parC = pick(sc, ['parent_id', 'parentID', 'parent', 'parentId']);
+        const arcC = pick(sc, ['time_archived', 'archived_at', 'archivedAt', 'archived']);
         const hasProject = tables.has('project');
         const pc = hasProject ? cols('project') : [];
         const pname = pick(pc, ['name', 'title']);
@@ -218,7 +264,7 @@ function tryNodeSqlite(dbCopy: string, limit: number): OpencodeSession[] | null 
           : 'NULL AS projectId';
         const rows = db
           .prepare(
-            `SELECT s."${idC}" AS id${titleC ? `, s."${titleC}" AS title` : `, '(untitled)' AS title`}${dirC ? `, s."${dirC}" AS directory` : `, NULL AS directory`}${updC ? `, s."${updC}" AS updatedAt` : `, NULL AS updatedAt`}, ${projSel} FROM session_v2 s${join} ${updC ? `ORDER BY s."${updC}" DESC` : ''} LIMIT ?`
+            `SELECT s."${idC}" AS id${titleC ? `, s."${titleC}" AS title` : `, '(untitled)' AS title`}${dirC ? `, s."${dirC}" AS directory` : `, NULL AS directory`}${updC ? `, s."${updC}" AS updatedAt` : `, NULL AS updatedAt`}${parC ? `, s."${parC}" AS parentId` : `, NULL AS parentId`}${arcC ? `, s."${arcC}" AS archivedAt` : `, NULL AS archivedAt`}, ${projSel} FROM session_v2 s${join} ${updC ? `ORDER BY s."${updC}" DESC` : ''} LIMIT ?`
           )
           .all(limit) as Record<string, unknown>[];
         return rows.map((r) => ({
@@ -228,6 +274,8 @@ function tryNodeSqlite(dbCopy: string, limit: number): OpencodeSession[] | null 
           projectName: (r as any).projectName ? String((r as any).projectName) : undefined,
           directory: r.directory ? String(r.directory) : undefined,
           updatedAt: typeof r.updatedAt === 'number' ? (r.updatedAt > 1e12 ? r.updatedAt : r.updatedAt * 1000) : undefined,
+          parentId: (r as any).parentId ? String((r as any).parentId) : undefined,
+          archivedAt: typeof (r as any).archivedAt === 'number' ? (r as any).archivedAt : undefined,
         }));
       }
       if (tables.has('session')) {
@@ -261,7 +309,12 @@ function sqliteCli(dbCopy: string, sql: string): Promise<string> {
 }
 
 export async function listOpencodeSessions(dbPath: string, limit = 100): Promise<OpencodeSession[]> {
-  // API-first (live, safest): `opencode session list` / `opencode api get /api/session`.
+  // 1) Live server via official SDK (same transport as upstream opencode-vscode).
+  try {
+    const viaServer = await listServerSessions(limit);
+    if (viaServer && viaServer.length) return viaServer;
+  } catch { /* fall through */ }
+  // 2) opencode CLI API.
   try {
     const viaApi = await tryOpencodeApiList(limit);
     if (viaApi && viaApi.length) return viaApi;
@@ -290,7 +343,12 @@ export async function listOpencodeSessions(dbPath: string, limit = 100): Promise
 }
 
 export async function readOpencodeSessionMessages(dbPath: string, sessionId: string, limit = 200): Promise<OpencodeMessage[]> {
-  // API-first: `opencode session export <id>` / `opencode api get /api/session/<id>...`.
+  // 1) Live server first (newest-first paging like upstream history.ts).
+  try {
+    const viaServer = await readServerMessages(sessionId, limit);
+    if (viaServer && viaServer.length) return viaServer;
+  } catch { /* fall through */ }
+  // 2) CLI export / api.
   try {
     const viaApi = await tryOpencodeApiMessages(sessionId, limit);
     if (viaApi && viaApi.length) return viaApi;
@@ -329,6 +387,122 @@ export async function readOpencodeSessionMessages(dbPath: string, sessionId: str
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Server transport via @opencode/client (upstream's connection model) */
+/* ------------------------------------------------------------------ */
+
+function opencodeOutput(): any {
+  try {
+    const vscode = require('vscode') as typeof import('vscode');
+    return vscode.window.createOutputChannel('DeepSeek Harness — opencode');
+  } catch {
+    return { appendLine: () => undefined, append: () => undefined };
+  }
+}
+
+async function listServerSessions(limit: number): Promise<OpencodeSession[] | null> {
+  const { connectOpencodeServer } = await import('./opencodeService.js');
+  const { server, reason } = await connectOpencodeServer(opencodeOutput() as any);
+  if (!server) {
+    opencodeOutput().appendLine?.(`[opencode] server unavailable: ${reason}`);
+    return null;
+  }
+  const res = await server.client.session.list({ parentID: null, limit }).catch(async () => server.client.session.list({ limit }));
+  const arr: any[] = Array.isArray(res) ? res : (res as any)?.sessions ?? (res as any)?.data ?? [];
+  if (!arr.length) return [];
+  return arr.slice(0, limit).map((s: any, i: number) => mapServerSession(s, i));
+}
+
+function mapServerSession(s: any, i: number): OpencodeSession {
+  const t = s.time ?? {};
+  const updated = toMs(s.time_updated ?? s.timeUpdated ?? t.updated ?? t.updatedAt ?? s.updatedAt) ?? toMs(t.created);
+  return {
+    id: String(s.id ?? s.sessionID ?? `srv-${i}`),
+    title: String(s.title ?? s.name ?? 'UNTITLED'),
+    projectId: s.projectID ?? s.project_id ?? undefined,
+    projectName: s.projectName ?? s.project ?? undefined,
+    directory: s.directory ?? s.workdir ?? s.cwd ?? s.worktree ?? undefined,
+    updatedAt: updated,
+    model: s.modelID ?? s.model?.id ?? undefined,
+    parentId: s.parentID ?? s.parent_id ?? undefined,
+    archivedAt: toMs(s.time?.archived ?? s.archivedAt ?? s.archived_at),
+  };
+}
+
+async function readServerMessages(sessionId: string, limit: number): Promise<OpencodeMessage[] | null> {
+  const { connectOpencodeServer } = await import('./opencodeService.js');
+  const { server } = await connectOpencodeServer(opencodeOutput() as any);
+  if (!server) return null;
+  const out: OpencodeMessage[] = [];
+  let cursor: string | undefined;
+  const PAGE = 100;
+  while (out.length < limit) {
+    const res: any = await server.client.message.list({ sessionID: sessionId, order: 'asc', limit: Math.min(PAGE, limit - out.length), ...(cursor ? { cursor } : {}) });
+    const arr: any[] = Array.isArray(res) ? res : res?.messages ?? res?.data ?? [];
+    if (!arr.length) break;
+    for (const m of arr) out.push(mapServerMessage(m, out.length));
+    cursor = res?.cursor ?? res?.next ?? undefined;
+    if (!cursor || arr.length < PAGE) break;
+  }
+  return out;
+}
+
+function mapServerMessage(m: any, seq: number): OpencodeMessage {
+  const role = String(m.type ?? m.role ?? 'message');
+  return { seq, role, text: renderServerMessage(m) };
+}
+
+/**
+ * TUI-mirror rendering, backported from upstream session-export.ts:
+ * text verbatim, reasoning as _Thinking:_, each tool as **Tool: name**
+ * with fenced input/output/error. Assistant header carries agent·model·duration.
+ */
+function renderServerMessage(m: any): string {
+  if (typeof m.text === 'string' && (!m.content || !Array.isArray(m.content))) return m.text.slice(0, 4000);
+  if (m.type === 'user') return String(m.text ?? '').slice(0, 4000);
+  const parts: string[] = [];
+  if (m.type === 'assistant' && (m.agent || m.model)) {
+    const created = m.time?.created;
+    const completed = m.time?.completed;
+    const dur = completed && created ? `${((completed - created) / 1000).toFixed(1)}s` : '';
+    const model = m.model ? (m.model.id ?? '') : '';
+    const details = [m.agent ? titleCase(String(m.agent)) : '', model, dur].filter(Boolean).join(' · ');
+    if (details) parts.push(`_(${details})_`);
+  }
+  for (const part of m.content ?? []) {
+    if (part.type === 'text' && part.text) parts.push(String(part.text));
+    else if (part.type === 'reasoning' && part.text) parts.push(`_Thinking:_\n\n${String(part.text)}`);
+    else if (part.type === 'tool') {
+      const st = part.state ?? {};
+      let block = `**Tool: ${part.name ?? part.id ?? 'tool'}**`;
+      if (st.input && typeof st.input === 'object') block += `\n\n**Input:**\n\`\`\`json\n${JSON.stringify(st.input, null, 2).slice(0, 2000)}\n\`\`\``;
+      const textOut = (st.content ?? []).filter((c: any) => c.type === 'text' && typeof c.text === 'string').map((c: any) => c.text).join('\n');
+      if (st.status === 'completed' && textOut) block += `\n\n**Output:**\n\`\`\`\n${textOut.slice(0, 2000)}\n\`\`\``;
+      if (st.status === 'error' && st.error?.message) block += `\n\n**Error:**\n\`\`\`\n${String(st.error.message).slice(0, 2000)}\n\`\`\``;
+      parts.push(block);
+    }
+  }
+  const text = parts.filter(Boolean).join('\n\n').slice(0, 4000);
+  return text || String(m.text ?? '').slice(0, 4000);
+}
+
+function titleCase(value: string): string {
+  return value.replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** Pane rows: root sessions only, archived hidden, newest activity first (upstream sessions-pane.ts). */
+export function toPaneRows(sessions: OpencodeSession[]): OpencodeSession[] {
+  return sessions
+    .filter((s) => !s.parentId && s.archivedAt === undefined)
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || String(a.title).localeCompare(String(b.title)) || String(a.id).localeCompare(String(b.id)));
+}
+
+export function sessionRowLabel(s: OpencodeSession): string {
+  const title = s.title?.trim() || 'UNTITLED';
+  const when = relativeTime(s.updatedAt);
+  return when ? `${title} — ${when}` : title;
+}
+
 function summarizeData(role: string, data: string): string {
   try {
     const obj = JSON.parse(data) as Record<string, unknown>;
@@ -356,4 +530,23 @@ export function formatSessionForDsh(session: OpencodeSession, messages: Opencode
     (session.projectName ? `- project: ${session.projectName}\n` : '');
   const body = messages.map((m) => `## ${m.role}\n${m.text}`).join('\n\n');
   return `${header}\n${body}`.slice(0, 24000);
+}
+
+/**
+ * Read-only transcript in OpenCode's TUI shape (upstream session-export.ts):
+ * `# title`, Session ID/Updated, `---` per turn, `## User`,
+ * `## Assistant`, thinking/tool sections already inline in message text.
+ */
+export function exportTranscriptMarkdown(session: OpencodeSession, messages: OpencodeMessage[]): string {
+  let out = `# ${session.title?.trim() || 'UNTITLED'}\n\n`;
+  out += `**Session ID:** ${session.id}\n`;
+  if (session.updatedAt) out += `**Updated:** ${new Date(session.updatedAt).toLocaleString()}\n`;
+  if (session.directory) out += `**Directory:** ${session.directory}\n`;
+  out += `\n---\n\n`;
+  const ordered = [...messages].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  for (const m of ordered) {
+    out += /user/i.test(m.role) ? `## User\n\n${m.text}\n\n` : `## Assistant\n\n${m.text}\n\n`;
+    out += `---\n\n`;
+  }
+  return out;
 }

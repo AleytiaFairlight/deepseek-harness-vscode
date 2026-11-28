@@ -2,7 +2,7 @@
   "name": "deepseek-harness-vscode",
   "displayName": "DeepSeek Harness",
   "description": "VS Code extension for DeepSeek Harness (ACP) with opencode session history access",
-  "version": "0.0.17",
+  "version": "0.0.18",
   "publisher": "deepseek-harness",
   "license": "MIT",
   "repository": {
@@ -216,7 +216,10 @@
         },
         "deepseekHarness.permissionPreset": {
           "type": "string",
-          "enum": ["workspace-write", "danger-full-access"],
+          "enum": [
+            "workspace-write",
+            "danger-full-access"
+          ],
           "default": "workspace-write",
           "description": "Harness permission preset: workspace-write (ask) or danger-full-access (never ask)."
         },
@@ -240,7 +243,8 @@
     "lint": "echo no-linter"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^1.4.0"
+    "@agentclientprotocol/sdk": "^1.4.0",
+    "@opencode/client": "^2.2.5"
   },
   "devDependencies": {
     "@types/node": "^20.12.0",

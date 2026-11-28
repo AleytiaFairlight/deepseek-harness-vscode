@@ -4,10 +4,13 @@ import { SettingsManager, PROVIDER_CATALOG, refreshDshEnv } from './settingsPane
 import { ensureDshOnBoot, installDsh } from './dshInstall';
 import { chatHtml } from './chatHtml';
 import {
+  exportTranscriptMarkdown,
   formatSessionForDsh,
   listOpencodeSessions,
   readOpencodeSessionMessages,
   resolveOpencodeDbPath,
+  sessionRowLabel,
+  toPaneRows,
   type OpencodeSession,
 } from './opencodeHistory';
 
@@ -42,7 +45,7 @@ class OpencodeTreeProvider implements vscode.TreeDataProvider<OpencodeItem> {
       return [diagnoseItem('No persistent history (in-memory DB) — click to Diagnose')];
     }
     try {
-      const sessions = await listOpencodeSessions(dbPath, 100);
+      const sessions = toPaneRows(await listOpencodeSessions(dbPath, 100));
       if (!sessions.length) return [diagnoseItem('(no opencode sessions: API+DB empty) — click to Diagnose')];
       this.output.appendLine(`[opencode] ${sessions.length} sessions from ${dbPath} (${source})`);
       const groups = new Map<string, OpencodeSession[]>();
@@ -51,11 +54,11 @@ class OpencodeTreeProvider implements vscode.TreeDataProvider<OpencodeItem> {
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key)!.push(s);
       }
-      if (groups.size <= 1) return sessions.map((s) => new OpencodeItem(sessionLabel(s), vscode.TreeItemCollapsibleState.None, s));
+      if (groups.size <= 1) return sessions.map((s) => new OpencodeItem(sessionRowLabel(s), vscode.TreeItemCollapsibleState.None, s));
       const out: OpencodeItem[] = [];
       for (const [name, list] of groups) {
         const group = new OpencodeItem(name, vscode.TreeItemCollapsibleState.Collapsed);
-        group.children = list.map((s) => new OpencodeItem(sessionLabel(s), vscode.TreeItemCollapsibleState.None, s));
+        group.children = list.map((s) => new OpencodeItem(sessionRowLabel(s), vscode.TreeItemCollapsibleState.None, s));
         out.push(group);
       }
       return out;
@@ -96,8 +99,7 @@ function unwrapSession(arg: unknown): OpencodeSession | undefined {
 }
 
 function sessionLabel(s: OpencodeSession): string {
-  const date = s.updatedAt ? new Date(s.updatedAt).toLocaleString() : '';
-  return `${s.title}${date ? ` — ${date}` : ''}`;
+  return sessionRowLabel(s);
 }
 
 async function openSessionDoc(session: OpencodeSession): Promise<void> {
@@ -185,11 +187,12 @@ class DshSessionProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
 type ChatMsg = { role: 'user' | 'dsh'; text: string; sessionId?: string };
 
 /** Bumped each release; shown in chat status bar + Output so stale cached panels are obvious. */
-const EXT_VERSION = '0.0.17';
+const EXT_VERSION = '0.0.18';
 
 class ChatEditorManager {
   private panel?: vscode.WebviewPanel;
   private transcripts = new Map<string, ChatMsg[]>();
+  private lastOpencodeId?: string;
 
   constructor(private context: vscode.ExtensionContext, private output: vscode.OutputChannel, private dsh: DshAcp) {
     dsh.onStreamingUpdate((text) => {
@@ -295,8 +298,13 @@ class ChatEditorManager {
     void this.panel?.webview.postMessage({ type: 'model', model: this.dsh.getModel(), permissionPreset: cfg.get('permissionPreset', 'workspace-write'), effort: this.dsh.getEffort(), cwd: this.workspaceLabel() });
   }
 
-  /** Load opencode history as chat bubbles (not as a prompt draft). */
-  loadOpencodeAsChat(opencode: OpencodeSession, msgs: ChatMsg[]): void {
+  /** Load opencode history as chat bubbles (not as a prompt draft). Returns false when already showing it (no reload, like upstream open()). */
+  loadOpencodeAsChat(opencode: OpencodeSession, msgs: ChatMsg[]): boolean {
+    if (this.lastOpencodeId === opencode.id && this.panel?.visible) {
+      this.open();
+      return false;
+    }
+    this.lastOpencodeId = opencode.id;
     const sid = this.dsh.activeSessionId ?? 'opencode-view';
     this.transcripts.set(sid, msgs.slice(-200));
     this.open();
@@ -312,6 +320,7 @@ class ChatEditorManager {
       effort: this.dsh.getEffort(),
       cwd: this.workspaceLabel(),
     });
+    return true;
   }
 
   async sendContextAndPrompt(prefix: string, session: OpencodeSession): Promise<void> {
@@ -524,7 +533,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const { path: dbPath } = resolveOpencodeDbPath(override);
         const messages = await readOpencodeSessionMessages(dbPath, session.id, 200);
         const doc = await vscode.workspace.openTextDocument({
-          content: `# ${session.title} (read-only preview — use chat for follow-ups)\n\n> id: ${session.id}\n\n${messages.map((m) => `## ${m.role}\n\n${m.text}`).join('\n\n')}`,
+          content: exportTranscriptMarkdown(session, messages),
           language: 'markdown',
         });
         await vscode.window.showTextDocument(doc, { preview: true, viewColumn: vscode.ViewColumn.Beside });
